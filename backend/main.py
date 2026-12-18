@@ -1,245 +1,413 @@
 import os
+import io
 import sqlite3
-from typing import Annotated, Literal, Sequence
-from typing_extensions import TypedDict
-from pydantic import BaseModel, Field
+from typing import TypedDict, Optional, List, Dict, Any
+import json
 
-from fastapi import FastAPI, HTTPException
-from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
-from langchain_core.tools import tool
-from langchain_google_genai import ChatGoogleGenerativeAI
-from langgraph.graph import StateGraph, START, END
-from langgraph.graph.message import add_messages
-from langgraph.prebuilt import create_react_agent
+from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 from google import genai
 from google.genai import types
 from qdrant_client import QdrantClient
+from langchain_core.messages import HumanMessage, SystemMessage
+from langgraph.graph import StateGraph, END
+from pypdf import PdfReader
+from docx import Document
 
-# =====================================================================
-# 1. ENVIRONMENT & CLIENT INITIALIZATION
-# =====================================================================
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-QDRANT_URL = os.environ.get("QDRANT_URL", "")
-QDRANT_API_KEY = os.environ.get("QDRANT_API_KEY", "")
+# ==========================================
+# 1. CONFIGURATION & CLIENT INITIALIZATION
+# ==========================================
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+if not GEMINI_API_KEY:
+    raise RuntimeError("GEMINI_API_KEY environment variable is required.")
 
-SQLITE_DB_PATH = "jobs.db"
-QDRANT_COLLECTION = "indonesian_jobs"
-EMBEDDING_DIM = 768
-
-llm = ChatGoogleGenerativeAI(
-    model="gemini-3.5-flash",
-    temperature=0.0,
-    google_api_key=GEMINI_API_KEY
-)
+DB_PATH = os.environ.get("DB_PATH", "jobs.db")
+QDRANT_PATH = os.environ.get("QDRANT_PATH", "qdrant_db")
+QDRANT_URL = os.environ.get("QDRANT_URL")
+QDRANT_API_KEY = os.environ.get("QDRANT_API_KEY")
+COLLECTION_NAME = "indonesian_jobs"
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
-qdrant_client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
 
-# =====================================================================
-# 2. DEFINE TOOLS FOR RAG AGENT & SQL AGENT
-# =====================================================================
 
-@tool
-def search_jobs_rag(query: str) -> str:
-    """
-    Search Indonesian job descriptions, required skills, responsibilities, and qualifications 
-    from Qdrant Cloud. Use this for semantic search, skill requirements, or job recommendations.
-    """
-    try:
-        emb_response = ai_client.models.embed_content(
-            model="gemini-embedding-001",
-            contents=query,
-            config=types.EmbedContentConfig(output_dimensionality=EMBEDDING_DIM)
+class DirectGeminiLLM:
+    def __init__(self, client, model_name: str):
+        self.client = client
+        self.model_name = model_name
+
+    def invoke(self, messages):
+        prompt_parts = [m.content for m in messages if hasattr(m, "content")]
+        full_prompt = "\n\n".join(prompt_parts)
+        return self.client.models.generate_content(
+            model=self.model_name,
+            contents=full_prompt,
         )
-        query_vector = emb_response.embeddings[0].values
 
-        hits = qdrant_client.query_points(
-            collection_name=QDRANT_COLLECTION,
-            query=query_vector,
-            limit=5
-        ).points
-
-        if not hits:
-            return "No matching job postings found in Qdrant."
-
-        results = []
-        for hit in hits:
-            payload = hit.payload or {}
-            results.append(
-                f"--- Match Score: {hit.score:.2f} (Job ID: {payload.get('job_id')}) ---\n"
-                f"{payload.get('text', '')}"
-            )
-        return "\n\n".join(results)
-    except Exception as e:
-        return f"Qdrant Search Error: {str(e)}"
+llm = DirectGeminiLLM(ai_client, "gemini-3.5-flash-lite")
 
 
-@tool
-def execute_jobs_sql(sql_query: str) -> str:
-    """
-    Execute a read-only SELECT SQL query on SQLite database 'jobs.db' (table: 'jobs').
-    Use this for counting jobs, filtering by location/salary/work_arrangement, or calculating averages.
-    """
-    if not sql_query.strip().upper().startswith("SELECT"):
-        return "Error: Only SELECT queries are permitted."
+if QDRANT_URL:
+    qdrant = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
+else:
+    qdrant = QdrantClient(path=QDRANT_PATH)
 
+
+# ==========================================
+# 2. HELPER TOOLS (SQL, QDRANT & CV PARSER)
+# ==========================================
+def embed_query(text: str) -> List[float]:
+    response = ai_client.models.embed_content(
+        model="gemini-embedding-001",
+        contents=text,
+        config=types.EmbedContentConfig(output_dimensionality=768),
+    )
+    return response.embeddings[0].values
+
+
+def search_qdrant_jobs(query_text: str, top_k: int = 5) -> List[Dict[str, Any]]:
+    vector = embed_query(query_text)
+    results = qdrant.query_points(
+        collection_name=COLLECTION_NAME,
+        query=vector,
+        limit=top_k,
+    ).points
+    hits = []
+    for hit in results:
+        payload = hit.payload or {}
+        hits.append({
+            "score": round(hit.score, 4),
+            "job_id": payload.get("job_id"),
+            "job_title": payload.get("job_title"),
+            "company_name": payload.get("company_name"),
+            "location": payload.get("location"),
+            "work_arrangement": payload.get("work_arrangement"),
+            "work_type": payload.get("work_type"),
+            "salary": payload.get("salary"),
+            "text": payload.get("text", ""),
+        })
+    return hits
+
+
+def run_readonly_sql(sql_query: str) -> List[Dict[str, Any]]:
+    cleaned = sql_query.strip().rstrip(";")
+    if not cleaned.lower().startswith("select"):
+        raise ValueError("Only SELECT queries are allowed for safety.")
+    forbidden = ["drop ", "delete ", "update ", "insert ", "alter ", "pragma ", "attach "]
+    if any(word in cleaned.lower() for word in forbidden):
+        raise ValueError("Unsafe SQL keyword detected.")
+
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
     try:
-        conn = sqlite3.connect(SQLITE_DB_PATH)
         cursor = conn.cursor()
-        cursor.execute(sql_query)
+        cursor.execute(cleaned)
         rows = cursor.fetchall()
-        col_names = [description[0] for description in cursor.description]
+        return [dict(row) for row in rows[:50]]
+    finally:
         conn.close()
 
-        if not rows:
-            return "Query executed successfully, but returned 0 rows."
 
-        formatted = [" | ".join(col_names)]
-        for row in rows[:25]:
-            formatted.append(" | ".join(str(val) for val in row))
-        return "\n".join(formatted)
-    except Exception as e:
-        return f"SQLite Execution Error: {str(e)}"
+def extract_cv_text(filename: str, file_bytes: bytes) -> str:
+    lower_name = filename.lower()
+    if lower_name.endswith(".pdf"):
+        reader = PdfReader(io.BytesIO(file_bytes))
+        return "\n".join(page.extract_text() or "" for page in reader.pages).strip()
+    elif lower_name.endswith(".docx"):
+        doc = Document(io.BytesIO(file_bytes))
+        return "\n".join(p.text for p in doc.paragraphs).strip()
+    elif lower_name.endswith(".txt"):
+        return file_bytes.decode("utf-8", errors="ignore").strip()
+    raise ValueError("Unsupported file format. Please upload a PDF, DOCX, or TXT file.")
 
-# =====================================================================
-# 3. DEFINE MULTI-AGENT ARCHITECTURE (SUPERVISOR + RAG + SQL)
-# =====================================================================
 
+def get_text(res) -> str:
+    if hasattr(res, "text") and res.text is not None:
+        return res.text
+    return str(res)
+
+
+# ==========================================
+# 3. MULTI-AGENT GRAPH (LANGGRAPH)
+# ==========================================
 class AgentState(TypedDict):
-    messages: Annotated[Sequence[BaseMessage], add_messages]
-    next_agent: str
+    user_message: str
+    cv_context: Optional[str]
+    route: str
+    sql_query: Optional[str]
+    retrieved_jobs: List[Dict[str, Any]]
+    final_answer: str
 
-class RouteDecision(BaseModel):
-    next_agent: Literal["rag_agent", "sql_agent", "general_chat"] = Field(
-        description=(
-            "Route to 'sql_agent' for quantitative queries (counts, salary ranges, locations, work_type, work_arrangement), "
-            "'rag_agent' for qualitative queries (job responsibilities, required skills, tech stack, job recommendations), "
-            "or 'general_chat' for greetings/general questions."
-        )
-    )
 
-def supervisor_node(state: AgentState):
-    """Agent Utama: Routes incoming requests to the appropriate specialist agent."""
-    system_prompt = (
-        "You are the Main Supervisor Agent (Agent Utama) for an Indonesian Job Market AI Assistant.\n"
-        "Route the user's request to the right specialist:\n"
-        "- 'sql_agent': Questions asking for numbers, counts, top companies, salary comparisons, "
-        "filtering by city/location, work_type (Full-time/Contract), or work_arrangement (Remote/Hybrid/On-site).\n"
-        "- 'rag_agent': Questions asking about required skills, qualifications, job descriptions, "
-        "responsibilities, or matching a candidate's background to suitable roles.\n"
-        "- 'general_chat': Greetings or general questions about how this assistant works."
-    )
-    router_llm = llm.with_structured_output(RouteDecision)
-    decision = router_llm.invoke([SystemMessage(content=system_prompt)] + list(state["messages"]))
-    return {"next_agent": decision.next_agent}
+def supervisor_node(state: AgentState) -> AgentState:
+    has_cv = bool(state.get("cv_context"))
+    prompt = f"""You are a Supervisor Router for an Indonesian Job Market AI Assistant.
+Classify the user's message into EXACTLY ONE of these 4 routes:
+- SQL: Counting jobs, averages, min/max salaries, comparisons, filtering by location/work_arrangement/work_type, or dataset statistics.
+- RAG: Searching jobs by skills, tech stack, job descriptions, responsibilities, or semantic similarity.
+- CAREER: Resume/CV review, career advice, skill gap analysis, or recommending jobs based on the user's uploaded CV (User currently has uploaded CV: {has_cv}).
+- GENERAL: Greetings, general questions about how the assistant works, or off-topic chat.
 
-# Specialist 1: RAG Agent
-rag_agent_executor = create_react_agent(
-    llm,
-    tools=[search_jobs_rag],
-    prompt=(
-        "You are the RAG Specialist Agent. Use `search_jobs_rag` to retrieve relevant Indonesian job postings. "
-        "Cite the Job Title, Company Name, Location, and Salary (if available) when summarizing skills or recommending jobs."
-    )
-)
+Reply with ONLY ONE WORD: SQL, RAG, CAREER, or GENERAL.
 
-def rag_node(state: AgentState):
-    result = rag_agent_executor.invoke({"messages": state["messages"]})
-    return {"messages": [result["messages"][-1]]}
+User message: {state['user_message']}"""
 
-# Specialist 2: SQL Agent (Tailored exactly to your Phase 1 Part 2 schema!)
-sql_schema_prompt = """
-You are the SQL Specialist Agent for SQLite database 'jobs.db'.
-Table Name: `jobs`
-Columns:
-- `job_id` (INTEGER): Unique ID
-- `job_title` (TEXT): Official job title (use LIKE '%keyword%' for flexible matching)
-- `company_name` (TEXT): Hiring company name
-- `location` (TEXT): City or region (e.g., 'Jakarta', 'Bandung', 'Surabaya')
-- `work_arrangement` (TEXT): Exact values are 'Remote', 'Hybrid', or 'On-site'
-- `work_type` (TEXT): Employment type (e.g., 'Full-time', 'Contract', 'Internship', 'Part-time')
-- `salary` (TEXT): Raw salary text
-- `salary_min` (INTEGER / NULL): Minimum monthly salary in IDR (e.g., 10000000 for 10 juta)
-- `salary_max` (INTEGER / NULL): Maximum monthly salary in IDR
+    res = llm.invoke([HumanMessage(content=prompt)])
+    decision = get_text(res).strip().upper()
+    if "SQL" in decision:
+        route = "SQL"
+    elif "CAREER" in decision:
+        route = "CAREER"
+    elif "RAG" in decision:
+        route = "RAG"
+    else:
+        route = "GENERAL"
+    return {**state, "route": route}
+
+
+def sql_agent_node(state: AgentState) -> AgentState:
+    sql_prompt = f"""You are a SQLite Expert for an Indonesian Job Market database.
+Generate ONLY a valid SQLite SELECT query (no markdown, no explanation) for table `jobs`.
+
+Columns in `jobs`:
+- job_id (INTEGER)
+- job_title (TEXT)
+- company_name (TEXT)
+- location (TEXT, e.g. 'Jakarta Selatan', 'Bandung', 'Remote', 'Surabaya')
+- work_arrangement (TEXT: 'On-site', 'Hybrid', 'Remote')
+- work_type (TEXT: 'Full time', 'Contract', 'Part time', 'Internship')
+- salary (TEXT, raw salary string)
+- salary_min (INTEGER, monthly IDR, may be NULL)
+- salary_max (INTEGER, monthly IDR, may be NULL)
 
 Rules:
-1. Always execute valid SQLite SELECT queries using `execute_jobs_sql`.
-2. When calculating salary averages or filtering salaries, add `WHERE salary_min IS NOT NULL`.
-3. Use `LOWER(job_title) LIKE '%...%'` or `LOWER(location) LIKE '%...%'` for case-insensitive searches.
-4. Present results clearly to the user (format IDR currency nicely, e.g., Rp 10.000.000).
-"""
+1. Only generate SELECT statements.
+2. Always include `LIMIT 15` unless doing an aggregation (COUNT, AVG, MIN, MAX, GROUP BY).
+3. Use `LIKE '%keyword%'` for text searches on `job_title`, `company_name`, or `location`.
+4. When calculating AVG, MIN, or MAX salary, add `WHERE salary_min IS NOT NULL`.
 
-sql_agent_executor = create_react_agent(
-    llm,
-    tools=[execute_jobs_sql],
-    prompt=sql_schema_prompt
-)
+User Question: {state['user_message']}"""
 
-def sql_node(state: AgentState):
-    result = sql_agent_executor.invoke({"messages": state["messages"]})
-    return {"messages": [result["messages"][-1]]}
+    sql_res = llm.invoke([HumanMessage(content=sql_prompt)])
+    raw_sql = get_text(sql_res).strip().replace("```sql", "").replace("```", "").strip()
 
-# Specialist 3: General Chat
-def general_chat_node(state: AgentState):
-    response = llm.invoke(
-        [SystemMessage(content="You are an Indonesian Job Market AI Assistant. Briefly explain that you can analyze job statistics/salaries via SQL and search job descriptions/skills via RAG.")]
-        + list(state["messages"])
-    )
-    return {"messages": [response]}
+    try:
+        rows = run_readonly_sql(raw_sql)
 
-# Compile LangGraph Workflow
+        answer_prompt = f"""You are a helpful Indonesian Job Market Data Analyst.
+Answer the user's question clearly based ONLY on the SQL query results below.
+Format salaries in Rupiah (IDR) cleanly if present. Respond in the same language the user used (Indonesian or English).
+
+User Question: {state['user_message']}
+SQL Executed: {raw_sql}
+SQL Results: {json.dumps(rows, ensure_ascii=False)}"""
+
+        final_res = llm.invoke([HumanMessage(content=answer_prompt)])
+        return {
+            **state,
+            "sql_query": raw_sql,
+            "retrieved_jobs": rows[:10],
+            "final_answer": get_text(final_res),
+        }
+    except Exception as e:
+        fallback_jobs = search_qdrant_jobs(state["user_message"], top_k=5)
+        fallback_prompt = f"""SQL execution encountered an issue ({e}), so I searched relevant job postings instead.
+Summarize these matching jobs to help answer the user's question in the same language they used:
+User Question: {state['user_message']}
+Jobs: {json.dumps(fallback_jobs, ensure_ascii=False)}"""
+        final_res = llm.invoke([HumanMessage(content=fallback_prompt)])
+        return {
+            **state,
+            "sql_query": f"-- Error: {e}\n{raw_sql}",
+            "retrieved_jobs": fallback_jobs,
+            "final_answer": get_text(final_res),
+        }
+
+
+def rag_agent_node(state: AgentState) -> AgentState:
+    jobs = search_qdrant_jobs(state["user_message"], top_k=5)
+    prompt = f"""You are an Indonesian Job Search Specialist.
+Using ONLY the retrieved job postings below, recommend and explain the best matching opportunities for the user.
+Highlight job title, company, location, work arrangement, salary (if available), and key skills.
+Respond in the same language the user used (Indonesian or English).
+
+User Query: {state['user_message']}
+Retrieved Jobs: {json.dumps(jobs, ensure_ascii=False)}"""
+
+    res = llm.invoke([HumanMessage(content=prompt)])
+    return {**state, "retrieved_jobs": jobs, "final_answer": get_text(res)}
+
+
+def career_agent_node(state: AgentState) -> AgentState:
+    cv_text = state.get("cv_context") or ""
+    search_query = f"{state['user_message']} {cv_text[:1000]}".strip()
+    jobs = search_qdrant_jobs(search_query, top_k=5)
+
+    prompt = f"""You are a Senior Career Consultant for the Indonesian tech & corporate job market.
+Provide personalized career advice, skill-gap recommendations, and job matching based on the candidate's CV (if provided) and the retrieved job openings.
+Respond in the same language the user used (Indonesian or English).
+
+Candidate CV Context:
+{cv_text if cv_text else 'No CV uploaded yet. Encourage the user to upload their CV in the sidebar for tailored matching.'}
+
+User Question: {state['user_message']}
+Top Matching Job Openings: {json.dumps(jobs, ensure_ascii=False)}"""
+
+    res = llm.invoke([HumanMessage(content=prompt)])
+    return {**state, "retrieved_jobs": jobs, "final_answer": get_text(res)}
+
+
+def general_node(state: AgentState) -> AgentState:
+    prompt = """You are a friendly AI Career & Indonesian Job Market Assistant.
+Briefly introduce what you can help with:
+1. Searching job statistics, locations, work arrangements (Remote/Hybrid), and salary ranges via SQL.
+2. Finding specific job postings by skills and descriptions via RAG.
+3. Reviewing uploaded CVs to recommend matching jobs and give career consultation.
+Respond in the same language the user used."""
+    res = llm.invoke([SystemMessage(content=prompt), HumanMessage(content=state["user_message"])])
+    return {**state, "final_answer": get_text(res)}
+
+
+def route_selector(state: AgentState) -> str:
+    return state["route"]
+
+
 workflow = StateGraph(AgentState)
 workflow.add_node("supervisor", supervisor_node)
-workflow.add_node("rag_agent", rag_node)
-workflow.add_node("sql_agent", sql_node)
-workflow.add_node("general_chat", general_chat_node)
+workflow.add_node("SQL", sql_agent_node)
+workflow.add_node("RAG", rag_agent_node)
+workflow.add_node("CAREER", career_agent_node)
+workflow.add_node("GENERAL", general_node)
 
-workflow.add_edge(START, "supervisor")
+workflow.set_entry_point("supervisor")
 workflow.add_conditional_edges(
     "supervisor",
-    lambda state: state["next_agent"],
+    route_selector,
     {
-        "rag_agent": "rag_agent",
-        "sql_agent": "sql_agent",
-        "general_chat": "general_chat"
-    }
+        "SQL": "SQL",
+        "RAG": "RAG",
+        "CAREER": "CAREER",
+        "GENERAL": "GENERAL",
+    },
 )
-workflow.add_edge("rag_agent", END)
-workflow.add_edge("sql_agent", END)
-workflow.add_edge("general_chat", END)
+workflow.add_edge("SQL", END)
+workflow.add_edge("RAG", END)
+workflow.add_edge("CAREER", END)
+workflow.add_edge("GENERAL", END)
 
-multi_agent_app = workflow.compile()
+agent_app = workflow.compile()
 
-# =====================================================================
-# 4. FASTAPI REST API (FOR DOCKER & GCP CLOUD RUN)
-# =====================================================================
-app = FastAPI(title="Indonesian Jobs Multi-Agent API", version="1.0")
+
+# ==========================================
+# 4. FASTAPI REST API ENDPOINTS
+# ==========================================
+app = FastAPI(title="Indonesian Job Multi-Agent AI API", version="1.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 
 class ChatRequest(BaseModel):
-    query: str
+    message: str
+    cv_context: Optional[str] = None
+
 
 class ChatResponse(BaseModel):
     answer: str
-    routed_to: str
+    agent_used: str
+    sql_query: Optional[str] = None
+    retrieved_jobs: List[Dict[str, Any]] = []
 
-@app.get("/health")
+
+@app.get("/")
 def health_check():
+    return {"status": "healthy", "service": "Indonesian Job Multi-Agent AI"}
+
+
+@app.get("/stats")
+def dataset_stats():
+    """Returns summary metrics from SQLite for the Streamlit dashboard."""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    total_jobs = cursor.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+    remote_jobs = cursor.execute("SELECT COUNT(*) FROM jobs WHERE work_arrangement = 'Remote'").fetchone()[0]
+    hybrid_jobs = cursor.execute("SELECT COUNT(*) FROM jobs WHERE work_arrangement = 'Hybrid'").fetchone()[0]
+    with_salary = cursor.execute("SELECT COUNT(*) FROM jobs WHERE salary_min IS NOT NULL").fetchone()[0]
+    conn.close()
     return {
-        "status": "healthy",
-        "sqlite_db_found": os.path.exists(SQLITE_DB_PATH),
-        "qdrant_collection": QDRANT_COLLECTION
+        "total_jobs": total_jobs,
+        "remote_jobs": remote_jobs,
+        "hybrid_jobs": hybrid_jobs,
+        "jobs_with_salary": with_salary,
     }
 
+
 @app.post("/chat", response_model=ChatResponse)
-def chat_endpoint(request: ChatRequest):
+def chat_endpoint(req: ChatRequest):
     try:
-        initial_state = {"messages": [HumanMessage(content=request.query)], "next_agent": ""}
-        final_state = multi_agent_app.invoke(initial_state)
-        ai_reply = final_state["messages"][-1].content
+        initial_state: AgentState = {
+            "user_message": req.message,
+            "cv_context": req.cv_context,
+            "route": "",
+            "sql_query": None,
+            "retrieved_jobs": [],
+            "final_answer": "",
+        }
+        result = agent_app.invoke(initial_state)
         return ChatResponse(
-            answer=str(ai_reply),
-            routed_to=final_state.get("next_agent", "unknown")
+            answer=result["final_answer"],
+            agent_used=result["route"],
+            sql_query=result.get("sql_query"),
+            retrieved_jobs=result.get("retrieved_jobs", []),
         )
     except Exception as e:
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/upload-cv")
+async def upload_cv_endpoint(file: UploadFile = File(...)):
+    """Extracts CV text, matches top 5 jobs in Qdrant, and returns initial recommendations."""
+    try:
+        content = await file.read()
+        cv_text = extract_cv_text(file.filename, content)
+        if len(cv_text) < 30:
+            raise HTTPException(status_code=400, detail="Could not extract enough text from the uploaded CV.")
+
+        matched_jobs = search_qdrant_jobs(cv_text[:2000], top_k=5)
+        jobs_summary = "\n\n".join(
+            f"- {j['job_title']} at {j['company_name']} ({j['location']}, {j['work_arrangement']}) | Salary: {j['salary']} | Match Score: {j['score']}"
+            for j in matched_jobs
+        )
+
+        prompt = f"""Analyze this candidate's CV and summarize (in the same language as the CV, Indonesian or English):
+1. Candidate's core skills, experience level, and strongest domain.
+2. Why the top 5 matched jobs below are suitable for them.
+3. 2-3 quick tips to strengthen their profile.
+
+CV Text:
+{cv_text[:4000]}
+
+Top 5 Matched Jobs:
+{jobs_summary}"""
+
+        analysis = get_text(llm.invoke([HumanMessage(content=prompt)]))
+        return {
+            "filename": file.filename,
+            "cv_text": cv_text,
+            "initial_analysis": analysis,
+            "matched_jobs": matched_jobs,
+        }
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))

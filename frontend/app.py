@@ -183,7 +183,7 @@ with tab_chat:
                                 "message": user_input,
                                 "cv_context": st.session_state.cv_text
                             }
-                            response = requests.post(f"{api_base_url}/chat", json=payload, timeout=60)
+                            response = requests.post(f"{api_base_url}/chat", json=payload, timeout=120)
                             response.raise_for_status()
                             res_data = response.json()
 
